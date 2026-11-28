@@ -335,18 +335,33 @@ void il2cpp_api_init(void *handle) {
         LOGE("Failed to initialize il2cpp api.");
         return;
     }
-    while (!il2cpp_is_vm_thread(nullptr)) {
-        LOGI("Waiting for il2cpp_init...");
-        sleep(1);
+    decltype(il2cpp_domain_get()) domain = nullptr;
+    for (int i = 0; i < 120 && !domain; i++) {
+        domain = il2cpp_domain_get();
+        if (!domain) {
+            LOGI("Waiting for il2cpp domain...");
+            sleep(1);
+        }
     }
-    auto domain = il2cpp_domain_get();
+    if (!domain) {
+        LOGE("il2cpp domain never appeared");
+        return;
+    }
+    LOGI("domain: %p, settling 10s", (void *) domain);
+    sleep(10);
+    LOGI("attaching thread");
     il2cpp_thread_attach(domain);
+    LOGI("attached");
 }
 
 void il2cpp_dump(const char *outDir) {
     LOGI("dumping...");
     size_t size;
-    auto domain = il2cpp_domain_get();
+    auto domain = il2cpp_domain_get ? il2cpp_domain_get() : nullptr;
+    if (!domain) {
+        LOGE("no il2cpp domain, dump aborted");
+        return;
+    }
     auto assemblies = il2cpp_domain_get_assemblies(domain, &size);
     std::stringstream imageOutput;
     for (int i = 0; i < size; ++i) {
