@@ -24,6 +24,7 @@
 #undef DO_API
 
 static uint64_t il2cpp_base = 0;
+#include "noomi_mod.h"
 
 void init_il2cpp_api(void *handle) {
 #define DO_API(r, n, p) {                      \
@@ -441,4 +442,5 @@ void il2cpp_dump(const char *outDir) {
     }
     outStream.close();
     LOGI("dump done!");
+    noomi::start(outDir);
 }
