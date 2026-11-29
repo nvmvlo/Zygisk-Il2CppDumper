@@ -24,8 +24,20 @@ static constexpr uint32_t kOffRegrab = 0xf0;
 static constexpr uint32_t kOffInput = 0x179;
 static constexpr int kInputCount = 7;
 
-static constexpr float kRegrabScaleDefault = 3.0f;
+static constexpr float kRegrabScaleDefault = 1.0f;
+// [field +0x158 | build 2.5.8-91 | dump 2026-11-28 | NoomiController.vpa, Rigidbody[] | hypothesis: all ragdoll bodies]
+static constexpr uint32_t kOffBodies = 0x158;
 static constexpr uint32_t kMaxTicks = 1u << 20;
+static constexpr size_t kHistTicks = 1000;
+static constexpr size_t kMaxBodies = 32;
+
+struct V3 { float x, y, z; };
+struct Q4 { float x, y, z, w; };
+struct BodySnap { V3 pos; Q4 rot; V3 vel; V3 ang; };
+typedef V3 (*GetV3Fn)(void *, const void *);
+typedef void (*SetV3Fn)(void *, V3, const void *);
+typedef Q4 (*GetQFn)(void *, const void *);
+typedef void (*SetQFn)(void *, Q4, const void *);
 
 typedef void (*TickFn)(void *, const void *);
 typedef void (*SetModeFn)(int32_t, const void *);
@@ -40,6 +52,16 @@ struct State {
     GetModeFn get_mode = nullptr;
     SimFn simulate = nullptr;
     GetDtFn get_dt = nullptr;
+    GetV3Fn rb_get_pos = nullptr, rb_get_vel = nullptr, rb_get_ang = nullptr;
+    SetV3Fn rb_set_pos = nullptr, rb_set_vel = nullptr, rb_set_ang = nullptr;
+    GetQFn rb_get_rot = nullptr;
+    SetQFn rb_set_rot = nullptr;
+    bool can_rewind = false;
+    std::vector<BodySnap> hist;
+    size_t hist_n = 0, hist_head = 0, hist_count = 0;
+    bool rewinding = false;
+    int rew_speed = 1;
+    uint8_t *cur_obj = nullptr;
     float regrab_scale = kRegrabScaleDefault;
     float regrab_orig = NAN;
     int regrab_bad = 0;
@@ -55,6 +77,11 @@ struct State {
     bool first_tick_logged = false;
 };
 static State g_st;
+
+static bool plausible_obj(const void *p) {
+    uint64_t v = reinterpret_cast<uint64_t>(p) & 0x00FFFFFFFFFFFFFFull;
+    return v > 0x10000 && v < 0x0000800000000000ull && (v & 7) == 0;
+}
 
 // ---------------- arm64 inline hook ----------------
 
@@ -176,6 +203,87 @@ static bool load_tape() {
     return true;
 }
 
+
+// ---------------- rewind: per-tick snapshots of the ragdoll rigidbodies ----------------
+
+static bool get_bodies(const uint8_t *obj, void **rbs, size_t *n) {
+    void *arr = *reinterpret_cast<void *const *>(obj + kOffBodies);
+    if (!plausible_obj(arr)) return false;
+    const uint8_t *a = static_cast<const uint8_t *>(arr);
+    uint64_t len = *reinterpret_cast<const uint64_t *>(a + 0x18);
+    if (len == 0 || len > kMaxBodies) return false;
+    void *const *items = reinterpret_cast<void *const *>(a + 0x20);
+    for (uint64_t i = 0; i < len; ++i) {
+        if (!plausible_obj(items[i])) return false;
+        rbs[i] = items[i];
+    }
+    *n = static_cast<size_t>(len);
+    return true;
+}
+
+static void push_snapshot(const uint8_t *obj) {
+    State &s = g_st;
+    if (!s.can_rewind) return;
+    void *rbs[kMaxBodies];
+    size_t n = 0;
+    if (!get_bodies(obj, rbs, &n)) return;
+    if (n != s.hist_n) {
+        s.hist_n = n;
+        s.hist.assign(kHistTicks * n, BodySnap());
+        s.hist_head = 0;
+        s.hist_count = 0;
+        LOGI("noomi: rewind buffer, %zu bodies, %zu ticks", n, kHistTicks);
+    }
+    BodySnap *row = &s.hist[s.hist_head * n];
+    for (size_t i = 0; i < n; ++i) {
+        row[i].pos = s.rb_get_pos(rbs[i], nullptr);
+        row[i].rot = s.rb_get_rot(rbs[i], nullptr);
+        row[i].vel = s.rb_get_vel(rbs[i], nullptr);
+        row[i].ang = s.rb_get_ang(rbs[i], nullptr);
+    }
+    s.hist_head = (s.hist_head + 1) % kHistTicks;
+    if (s.hist_count < kHistTicks) s.hist_count++;
+}
+
+// Restores the state from k ticks ago and drops those k snapshots (and tape entries).
+static bool restore_back(const uint8_t *obj, size_t k) {
+    State &s = g_st;
+    if (!s.can_rewind || s.hist_count == 0 || k == 0) return false;
+    if (k > s.hist_count) k = s.hist_count;
+    void *rbs[kMaxBodies];
+    size_t n = 0;
+    if (!get_bodies(obj, rbs, &n) || n != s.hist_n) return false;
+    size_t idx = (s.hist_head + kHistTicks - k) % kHistTicks;
+    const BodySnap *row = &s.hist[idx * n];
+    for (size_t i = 0; i < n; ++i) {
+        s.rb_set_pos(rbs[i], row[i].pos, nullptr);
+        s.rb_set_rot(rbs[i], row[i].rot, nullptr);
+        s.rb_set_vel(rbs[i], row[i].vel, nullptr);
+        s.rb_set_ang(rbs[i], row[i].ang, nullptr);
+    }
+    s.hist_head = idx;
+    s.hist_count -= k;
+    if (s.recording) s.tape.resize(s.tape.size() >= k ? s.tape.size() - k : 0);
+    if (s.playing) s.play_pos = s.play_pos >= k ? s.play_pos - k : 0;
+    return true;
+}
+
+static bool enter_pause() {
+    State &s = g_st;
+    if (!(s.set_mode && s.simulate && s.get_dt)) {
+        LOGW("noomi: pause gated, Physics/Time methods not resolved");
+        return false;
+    }
+    if (!s.paused) {
+        s.saved_mode = s.get_mode ? s.get_mode(nullptr) : 0;
+        s.set_mode(2, nullptr);  // SimulationMode.Script
+        s.paused = true;
+        s.step_left = 0;
+        LOGI("noomi: paused (saved simulationMode %d)", s.saved_mode);
+    }
+    return true;
+}
+
 // ---------------- commands: files/cmd holds one line, e.g. "pause", "step 5" ----------------
 
 static void handle_cmd(const char *line) {
@@ -185,18 +293,11 @@ static void handle_cmd(const char *line) {
     if (sscanf(line, "%15s %d", verb, &n) < 1) return;
     if (n < 1) n = 1;
     if (n > 100000) n = 100000;
-    const bool can_pause = s.set_mode && s.simulate && s.get_dt;
     if (!strcmp(verb, "pause")) {
-        if (!can_pause) {
-            LOGW("noomi: pause gated, Physics/Time methods not resolved");
-        } else if (!s.paused) {
-            s.saved_mode = s.get_mode ? s.get_mode(nullptr) : 0;
-            s.set_mode(2, nullptr);  // SimulationMode.Script
-            s.paused = true;
-            s.step_left = 0;
-            LOGI("noomi: paused (saved simulationMode %d)", s.saved_mode);
-        }
+        s.rewinding = false;
+        enter_pause();
     } else if (!strcmp(verb, "resume")) {
+        s.rewinding = false;
         if (s.paused) {
             s.set_mode(s.saved_mode, nullptr);
             s.paused = false;
@@ -204,11 +305,28 @@ static void handle_cmd(const char *line) {
             LOGI("noomi: resumed");
         }
     } else if (!strcmp(verb, "step")) {
+        s.rewinding = false;
         if (s.paused) {
             s.step_left += n;
             LOGI("noomi: step +%d, queued %d", n, s.step_left);
         } else {
             LOGW("noomi: step needs pause first");
+        }
+    } else if (!strcmp(verb, "rewind")) {
+        if (!s.can_rewind) {
+            LOGW("noomi: rewind gated, Rigidbody methods not resolved");
+        } else if (enter_pause()) {
+            s.rewinding = true;
+            s.rew_speed = n;
+            LOGI("noomi: rewinding x%d, %zu ticks in buffer", n, s.hist_count);
+        }
+    } else if (!strcmp(verb, "back")) {
+        if (!s.can_rewind) {
+            LOGW("noomi: back gated, Rigidbody methods not resolved");
+        } else if (enter_pause()) {
+            s.rewinding = false;
+            bool ok = s.cur_obj && restore_back(s.cur_obj, static_cast<size_t>(n));
+            LOGI("noomi: back %d -> %s, %zu ticks left", n, ok ? "ok" : "failed", s.hist_count);
         }
     } else if (!strcmp(verb, "rec")) {
         if (s.playing) {
@@ -234,8 +352,8 @@ static void handle_cmd(const char *line) {
             LOGI("noomi: play stopped at %zu", s.play_pos);
         }
     } else if (!strcmp(verb, "status")) {
-        LOGI("noomi: status paused=%d step_left=%d rec=%d play=%d tape=%zu regrab_orig=%f scale=%f ticks=%u",
-             s.paused, s.step_left, s.recording, s.playing, s.tape.size(), s.regrab_orig,
+        LOGI("noomi: status paused=%d step_left=%d rec=%d play=%d tape=%zu hist=%zu regrab_orig=%f scale=%f ticks=%u",
+             s.paused, s.step_left, s.recording, s.playing, s.tape.size(), s.hist_count, s.regrab_orig,
              s.regrab_scale, s.ticks);
     } else {
         LOGW("noomi: unknown cmd '%s'", verb);
@@ -263,13 +381,9 @@ static void poll_cmd() {
 
 // ---------------- the hook ----------------
 
-static bool plausible_obj(const void *p) {
-    uint64_t v = reinterpret_cast<uint64_t>(p) & 0x00FFFFFFFFFFFFFFull;
-    return v > 0x10000 && v < 0x0000800000000000ull && (v & 7) == 0;
-}
-
 static void apply_regrab(uint8_t *obj) {
     State &s = g_st;
+    if (s.regrab_scale == 1.0f) return;
     float *p = reinterpret_cast<float *>(obj + kOffRegrab);
     float v = *p;
     if (std::isnan(s.regrab_orig)) {
@@ -296,12 +410,21 @@ static void hook_fixed_update(void *self, const void *mi) {
         s.first_tick_logged = true;
         LOGI("noomi: hook live, self %p", self);
     }
-    if ((s.ticks++ % 10u) == 0) poll_cmd();
+    s.cur_obj = obj;
+    if ((s.ticks++ % 2u) == 0) poll_cmd();
     apply_regrab(obj);
     if (s.paused) {
+        if (s.rewinding) {
+            if (s.hist_count == 0 || !restore_back(obj, static_cast<size_t>(s.rew_speed))) {
+                s.rewinding = false;
+                LOGI("noomi: rewind stopped, buffer empty");
+            }
+            return;
+        }
         if (s.step_left <= 0) return;
         s.step_left--;
     }
+    push_snapshot(obj);
     uint8_t *in = obj + kOffInput;
     if (s.playing) {
         if (s.play_pos < s.tape.size()) {
@@ -379,6 +502,23 @@ static void start(const char *outDir) {
     s.get_mode = reinterpret_cast<GetModeFn>(resolve(physics, "get_simulationMode", 0, "Physics.get_simulationMode"));
     s.simulate = reinterpret_cast<SimFn>(resolve(physics, "Simulate", 1, "Physics.Simulate"));
     s.get_dt = reinterpret_cast<GetDtFn>(resolve(timec, "get_fixedDeltaTime", 0, "Time.get_fixedDeltaTime"));
+
+    Il2CppClass *rb = find_class("UnityEngine", "Rigidbody");
+    s.rb_get_pos = reinterpret_cast<GetV3Fn>(resolve(rb, "get_position", 0, "Rigidbody.get_position"));
+    s.rb_set_pos = reinterpret_cast<SetV3Fn>(resolve(rb, "set_position", 1, "Rigidbody.set_position"));
+    s.rb_get_rot = reinterpret_cast<GetQFn>(resolve(rb, "get_rotation", 0, "Rigidbody.get_rotation"));
+    s.rb_set_rot = reinterpret_cast<SetQFn>(resolve(rb, "set_rotation", 1, "Rigidbody.set_rotation"));
+    void *gv = resolve(rb, "get_linearVelocity", 0, "Rigidbody.get_linearVelocity");
+    if (!gv) gv = resolve(rb, "get_velocity", 0, "Rigidbody.get_velocity");
+    void *sv = resolve(rb, "set_linearVelocity", 1, "Rigidbody.set_linearVelocity");
+    if (!sv) sv = resolve(rb, "set_velocity", 1, "Rigidbody.set_velocity");
+    s.rb_get_vel = reinterpret_cast<GetV3Fn>(gv);
+    s.rb_set_vel = reinterpret_cast<SetV3Fn>(sv);
+    s.rb_get_ang = reinterpret_cast<GetV3Fn>(resolve(rb, "get_angularVelocity", 0, "Rigidbody.get_angularVelocity"));
+    s.rb_set_ang = reinterpret_cast<SetV3Fn>(resolve(rb, "set_angularVelocity", 1, "Rigidbody.set_angularVelocity"));
+    s.can_rewind = s.rb_get_pos && s.rb_set_pos && s.rb_get_rot && s.rb_set_rot && s.rb_get_vel &&
+                   s.rb_set_vel && s.rb_get_ang && s.rb_set_ang;
+    LOGI("noomi: rewind %s", s.can_rewind ? "available" : "gated");
 
     uint32_t *tr = nullptr;
     if (!build_trampoline(static_cast<uint8_t *>(fu), &tr)) {
